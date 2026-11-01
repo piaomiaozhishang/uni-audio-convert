@@ -9,6 +9,40 @@ import java.io.RandomAccessFile
  */
 object AudioSniffer {
 
+    /** 直通需要确定的容器/编码；未知数据、AAC/ADTS、MP4 都交给 FFmpeg。 */
+    fun detectCopySafeExt(file: File): String? = runCatching {
+        RandomAccessFile(file, "r").use { input ->
+            val head = ByteArray(12)
+            if (input.read(head) < 12) return@use null
+            fun tag(offset: Int, text: String) = text.indices.all {
+                head[offset + it] == text[it].code.toByte()
+            }
+            when {
+                tag(0, "fLaC") -> "flac"
+                tag(0, "RIFF") && tag(8, "WAVE") -> "wav"
+                tag(0, "FORM") && tag(8, "AIFF") -> "aiff"
+                else -> {
+                    if (tag(0, "ID3")) {
+                        if ((6..9).any { head[it].toInt() and 0x80 != 0 }) return@use null
+                        var tagSize = 0L
+                        for (i in 6..9) tagSize = (tagSize shl 7) or head[i].toLong()
+                        val footer = if (head[3].toInt() == 4 && head[5].toInt() and 0x10 != 0) 10 else 0
+                        input.seek(10 + tagSize + footer)
+                        if (input.read(head) < 4) return@use null
+                    }
+                    val b0 = head[0].toInt() and 0xFF
+                    val b1 = head[1].toInt() and 0xFF
+                    val b2 = head[2].toInt() and 0xFF
+                    // MPEG Layer III；AAC ADTS 的 layer 位为 00，不可误判成 MP3。
+                    if (b0 == 0xFF && b1 and 0xE0 == 0xE0 &&
+                        b1 and 0x06 == 0x02 && b1 and 0x18 != 0x08 &&
+                        b2 and 0xF0 != 0xF0 && b2 and 0x0C != 0x0C
+                    ) "mp3" else null
+                }
+            }
+        }
+    }.getOrNull()
+
     fun detectExt(file: File): String {
         val head = ByteArray(16)
         val n = try {

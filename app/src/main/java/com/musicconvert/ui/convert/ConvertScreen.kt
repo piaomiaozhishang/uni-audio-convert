@@ -3,6 +3,7 @@ package com.musicconvert.ui.convert
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -70,6 +72,7 @@ import kotlinx.coroutines.flow.first
 @Composable
 fun ConvertScreen(
     onRequestNotificationPermission: () -> Unit,
+    onOpenFormats: () -> Unit,
 ) {
     val context = LocalContext.current
     val container = (context.applicationContext as MusicConvertApp).container
@@ -99,23 +102,30 @@ fun ConvertScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 20.dp, bottom = 8.dp)) {
-            Text(
-                text = "音频转换",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "全格式互转 · 加密文件本地解密 · 不上传",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 12.dp, top = 20.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "音频转换",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "全格式互转 · 加密文件本地解密 · 不上传",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         if (tasks.isEmpty()) {
-            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                EmptyState(onPick = { picker.launch(arrayOf("*/*")) })
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EmptyState(onOpenFormats = onOpenFormats)
             }
         } else {
             LazyColumn(
@@ -152,10 +162,13 @@ fun ConvertScreen(
 }
 
 @Composable
-private fun EmptyState(onPick: () -> Unit) {
+private fun EmptyState(onOpenFormats: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.padding(32.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(28.dp))
+            .clickable(onClickLabel = "查看支持的格式", onClick = onOpenFormats)
+            .padding(32.dp),
     ) {
         Box(
             modifier = Modifier
@@ -165,7 +178,7 @@ private fun EmptyState(onPick: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = Icons.Default.PlayArrow,
+                imageVector = Icons.Default.Search,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.size(44.dp),
@@ -173,23 +186,10 @@ private fun EmptyState(onPick: () -> Unit) {
         }
         Spacer(Modifier.height(24.dp))
         Text(
-            text = "还没有添加文件",
+            text = "点击查看支持哪些格式",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "支持 mp3 / flac / wav / ape / m4a 等常见格式，\n也能直接选中 .ncm 等加密文件",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        )
-        Spacer(Modifier.height(24.dp))
-        FilledTonalButton(onClick = onPick) {
-            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("选择文件")
-        }
     }
 }
 

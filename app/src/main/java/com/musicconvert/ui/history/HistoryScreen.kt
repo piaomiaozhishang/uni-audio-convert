@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,17 +45,26 @@ import com.musicconvert.util.formatSize
 import com.musicconvert.util.formatTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable
 fun HistoryScreen(onPlay: (String, String) -> Unit) {
     val context = LocalContext.current
     val container = (context.applicationContext as MusicConvertApp).container
-    val tasks by container.engine.queue.collectAsStateWithLifecycle()
-    val doneCount = tasks.count { it.status == TaskStatus.DONE || it.status == TaskStatus.FAILED }
+    val scope = rememberCoroutineScope()
+    // 仅在任务完成集合变化时刷新历史，避免每次转换进度都重组隐藏页面。
+    val completedTasks = remember(container.engine) {
+        container.engine.queue.map { tasks ->
+            tasks.filter { it.status == TaskStatus.DONE || it.status == TaskStatus.FAILED }.map { it.id }
+        }.distinctUntilChanged()
+    }
+    val completedIds by completedTasks.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var entries by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
 
-    LaunchedEffect(doneCount) {
+    LaunchedEffect(completedIds) {
         entries = withContext(Dispatchers.IO) { container.historyStore.queryAll() }
     }
 
@@ -80,8 +90,10 @@ fun HistoryScreen(onPlay: (String, String) -> Unit) {
             }
             if (entries.isNotEmpty()) {
                 TextButton(onClick = {
-                    container.historyStore.clear()
-                    entries = emptyList()
+                    scope.launch {
+                        withContext(Dispatchers.IO) { container.historyStore.clear() }
+                        entries = emptyList()
+                    }
                 }) {
                     Text("清空")
                 }

@@ -13,17 +13,24 @@ import com.musicconvert.data.model.ConvertTask
 import com.musicconvert.data.model.OutputFormat
 import com.musicconvert.data.model.TaskStatus
 import com.musicconvert.decrypt.DecryptedAudio
+import com.musicconvert.decrypt.AudioSniffer
 import com.musicconvert.decrypt.EkeyStore
 import com.musicconvert.decrypt.EncryptedKind
 import com.musicconvert.decrypt.MusicDecryptor
 import com.musicconvert.ffmpeg.FfmpegRunner
 import com.musicconvert.util.FfmpegArgs
 import com.musicconvert.util.OutputWriter
+import com.musicconvert.util.ProgressThrottle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +38,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -53,11 +62,10 @@ class ConvertEngine(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 上次没跑完的任务（进程被杀时留下的），恢复成待处理 */
-    private val restored = queueStore.load()
-    private val nextId = AtomicLong((restored.maxOfOrNull { it.id } ?: 0L) + 1)
+    private val nextId = AtomicLong(1)
+    private val persistenceMutex = Mutex()
 
-    private val _queue = MutableStateFlow(restored)
+    private val _queue = MutableStateFlow<List<ConvertTask>>(emptyList())
     val queue: StateFlow<List<ConvertTask>> = _queue.asStateFlow()
 
     private val _running = MutableStateFlow(false)
@@ -65,9 +73,17 @@ class ConvertEngine(
 
     private var loopJob: Job? = null
 
+    // 读取队列不阻塞 Application/首帧；入队与开始操作等待恢复，避免覆盖旧任务。
+    private val restored = scope.async {
+        val pending = queueStore.load()
+        nextId.set((pending.maxOfOrNull { it.id } ?: 0L) + 1)
+        _queue.value = pending
+    }
+
     fun enqueue(uris: List<Uri>, format: OutputFormat, bitrate: Int) {
         if (uris.isEmpty()) return
         scope.launch {
+            restored.await()
             val added = uris.mapNotNull { uri ->
                 // 不拿持久权限的话，进程重启后这个 URI 就读不到了
                 runCatching {
@@ -88,39 +104,38 @@ class ConvertEngine(
             }
             if (added.isNotEmpty()) {
                 _queue.update { it + added }
-                queueStore.save(_queue.value)
+                persistQueue()
             }
         }
     }
 
     fun remove(id: Long) {
         _queue.update { list -> list.filterNot { it.id == id && !it.isRunning } }
-        queueStore.save(_queue.value)
+        scope.launch { restored.await(); persistQueue() }
     }
 
     fun clearFinished() {
         _queue.update { list -> list.filter { it.status == TaskStatus.PENDING || it.isRunning } }
-        queueStore.save(_queue.value)
+        scope.launch { restored.await(); persistQueue() }
     }
 
     fun start() {
-        if (_running.value) return
+        if (!_running.compareAndSet(false, true)) return
         loopJob = scope.launch {
-            _running.value = true
             try {
+                restored.await()
                 while (true) {
                     val next = _queue.value.firstOrNull { it.status == TaskStatus.PENDING } ?: break
                     process(next)
                 }
             } finally {
-                _running.value = false
+                withContext(NonCancellable) { persistQueue() }
             }
-        }
+        }.also { job -> job.invokeOnCompletion { _running.value = false } }
     }
 
     fun stop() {
         loopJob?.cancel()
-        loopJob = null
         _queue.update { list ->
             list.map {
                 when {
@@ -130,8 +145,8 @@ class ConvertEngine(
                 }
             }
         }
-        _running.value = false
-        queueStore.save(_queue.value)
+        // 等待原转换真正退出后再允许下一批，避免取消后多个 FFmpeg 会话抢 CPU。
+        scope.launch { restored.await(); persistQueue() }
     }
 
     private suspend fun process(task: ConvertTask) {
@@ -141,27 +156,34 @@ class ConvertEngine(
         var producedUri: String? = null
 
         try {
+            val taskContext = currentCoroutineContext()
+            val throttle = ProgressThrottle()
+            fun report(p: Float, from: Float, span: Float) {
+                if (!taskContext.isActive) return
+                val global = from + p.coerceIn(0f, 1f) * span
+                if (throttle.shouldReport(global)) {
+                    updateTask(task.id) { it.copy(progress = global) }
+                }
+            }
+            updateTask(task.id) { it.copy(status = TaskStatus.CONVERTING, message = "读取文件") }
             val rawExt = task.sourceName.substringAfterLast('.', "bin")
             val rawIn = File(work, "in.$rawExt")
             withContext(Dispatchers.IO) {
                 context.contentResolver.openInputStream(Uri.parse(task.sourceUri))?.use { input ->
-                    rawIn.outputStream().use { input.copyTo(it, COPY_BUFFER) }
+                    rawIn.outputStream().use { out ->
+                        val buffer = ByteArray(COPY_BUFFER)
+                        var bytes = input.read(buffer)
+                        while (bytes >= 0) {
+                            taskContext.ensureActive()
+                            out.write(buffer, 0, bytes)
+                            bytes = input.read(buffer)
+                        }
+                    }
                 } ?: throw IllegalStateException("无法读取源文件")
             }
 
             val kind = MusicDecryptor.sniff(task.sourceName, rawIn)
             var meta: DecryptedAudio? = null
-
-            // 进度按 1% 粒度上报：ffmpeg/解密每秒回调十几次，每次都会触发列表重组，
-            // 低端机上这就是明显的掉帧来源。
-            var lastPct = -1
-            fun report(p: Float, from: Float, span: Float) {
-                val global = from + p * span
-                val pct = (global * 100).toInt()
-                if (pct == lastPct) return
-                lastPct = pct
-                updateTask(task.id) { it.copy(progress = global) }
-            }
 
             val audioSource: File = if (kind != EncryptedKind.UNKNOWN) {
                 updateTask(task.id) { it.copy(status = TaskStatus.DECRYPTING, progress = 0f) }
@@ -172,7 +194,10 @@ class ConvertEngine(
                     kind = kind,
                     fileName = task.sourceName,
                     ekeyLookup = { names -> ekeyStore.lookup(names) },
-                    onProgress = { p -> report(p, 0f, 0.45f) },
+                    onProgress = { p ->
+                        taskContext.ensureActive()
+                        report(p, 0f, 0.45f)
+                    },
                 )
                 meta = result
                 result.file
@@ -182,7 +207,8 @@ class ConvertEngine(
 
             // 同容器同编码：直接搬文件，跳过重编码。
             // 既省掉绝大部分耗时，也避免把 320k 的 mp3 再压一遍造成二次损失。
-            val sourceExt = meta?.containerExt?.lowercase()
+            // 普通文件也可以直通；严格检查内容，不能凭后缀或猜测跳过编码。
+            val sourceExt = AudioSniffer.detectCopySafeExt(audioSource)
             if (settings.preferDirectCopy &&
                 sourceExt != null &&
                 task.outputFormat.directCopySafe &&
@@ -192,7 +218,8 @@ class ConvertEngine(
                 updateTask(task.id) {
                     it.copy(status = TaskStatus.CONVERTING, progress = 0.9f)
                 }
-                val rawBase = meta.title?.takeIf { it.isNotBlank() }
+                taskContext.ensureActive()
+                val rawBase = meta?.title?.takeIf { it.isNotBlank() }
                     ?: task.sourceName.substringBeforeLast('.')
                 val name = OutputWriter.sanitize(rawBase) + "." + task.outputFormat.ext
                 producedUri = OutputWriter.save(
@@ -276,8 +303,12 @@ class ConvertEngine(
             record(task, false, message, null)
         } finally {
             runCatching { work.deleteRecursively() }
-            queueStore.save(_queue.value)
+            withContext(NonCancellable) { persistQueue() }
         }
+    }
+
+    private suspend fun persistQueue() {
+        persistenceMutex.withLock { queueStore.save(_queue.value) }
     }
 
     private suspend fun record(

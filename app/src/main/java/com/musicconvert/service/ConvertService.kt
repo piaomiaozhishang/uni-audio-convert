@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.musicconvert.MainActivity
 import com.musicconvert.MusicConvertApp
@@ -17,8 +18,11 @@ import com.musicconvert.data.model.TaskStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -27,8 +31,9 @@ import kotlinx.coroutines.launch
  */
 class ConvertService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var engine: ConvertEngine
+    private var observer: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -45,30 +50,39 @@ class ConvertService : Service() {
             return START_NOT_STICKY
         }
 
-        startInForeground("准备转换", null)
+        startInForeground("准备转换", null, initial = true)
 
-        scope.launch {
-            engine.queue.collectLatest { queue ->
-                if (queue.isEmpty()) return@collectLatest
-                val active = queue.firstOrNull { it.isRunning }
-                val finished = queue.count { it.status == TaskStatus.DONE || it.status == TaskStatus.FAILED }
-                val remaining = queue.count { it.status == TaskStatus.PENDING }
+        observer?.cancel()
+        observer = scope.launch {
+            var lastUpdate = 0L
+            var lastTask: Pair<Long, TaskStatus>? = null
+            combine(engine.queue, engine.running) { queue, running -> queue to running }
+                .conflate().collect { (queue, running) ->
+                    val active = queue.firstOrNull { it.isRunning }
+                    val finished = queue.count { it.status == TaskStatus.DONE || it.status == TaskStatus.FAILED }
+                    val remaining = queue.count { it.status == TaskStatus.PENDING }
 
-                if (active != null) {
-                    val text = active.sourceName.take(32) +
-                        "  " + (active.progress * 100).toInt() + "%"
-                    startInForeground(text, active.progress)
-                } else if (remaining == 0 && !engine.running.value) {
-                    val ok = queue.count { it.status == TaskStatus.DONE }
-                    notifyFinished(ok, finished - ok)
-                    stopSelf()
+                    if (active != null) {
+                        val now = SystemClock.elapsedRealtime()
+                        val task = active.id to active.status
+                        if (task == lastTask && now - lastUpdate < 250L) return@collect
+                        lastTask = task
+                        lastUpdate = now
+                        val text = active.sourceName.take(32) +
+                            "  " + (active.progress * 100).toInt() + "%"
+                        startInForeground(text, active.progress)
+                    } else if (remaining == 0 && !running) {
+                        val ok = queue.count { it.status == TaskStatus.DONE }
+                        val settings = (application as MusicConvertApp).container.settingsStore.settings.first()
+                        if (finished > 0 && settings.notifyOnFinish) notifyFinished(ok, finished - ok)
+                        stopSelf()
+                    }
                 }
-            }
         }
         return START_NOT_STICKY
     }
 
-    private fun startInForeground(text: String, progress: Float?) {
+    private fun startInForeground(text: String, progress: Float?, initial: Boolean = false) {
         val cancelIntent = PendingIntent.getService(
             this,
             1,
@@ -98,12 +112,16 @@ class ConvertService : Service() {
         }
 
         val notification = builder.build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (!initial) {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
             )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }

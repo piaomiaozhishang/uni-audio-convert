@@ -1,71 +1,117 @@
 package com.musicconvert.util
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URI
 
-/**
- * 版本检查。**只有点「检查更新」时才会联网**，其余功能全程离线。
- *
- * 走 Gitee 的 releases API（不需要 token，公开仓库可读）。
- * 仓库还没发版时会返回 404，这种情况明确告诉用户"暂无发布版本"而不是报网络错误。
- */
+/** 进入前台或手动检查时读取公开版本配置，不上传音频。 */
 object UpdateChecker {
 
-    const val RELEASES_PAGE = "https://gitee.com/piaomiaozhishang/uni-audio-convert/releases"
-    private const val API =
-        "https://gitee.com/api/v5/repos/piaomiaozhishang/uni-audio-convert/releases/latest"
+    const val DOWNLOAD_URL = "https://pan.quark.cn/s/b96c401fa924"
+    const val MANIFEST_URL =
+        "https://gitee.com/piaomiaozhishang/uni-audio-convert/raw/master/update.json"
 
     sealed interface Result {
-        data class Newer(val version: String) : Result
-        data object Latest : Result
+        data class Newer(val version: String, val title: String, val announcement: String, val url: String = DOWNLOAD_URL, val forceUpdate: Boolean = false, val versionCode: Long = 0) : Result
+        data class Latest(val url: String = DOWNLOAD_URL) : Result
         data class Failed(val message: String) : Result
     }
 
-    suspend fun check(current: String): Result = withContext(Dispatchers.IO) {
+    suspend fun check(current: String, currentCode: Long = 0, sdk: Int = Int.MAX_VALUE): Result = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(API).openConnection() as HttpURLConnection).apply {
+            conn = (URL("$MANIFEST_URL?t=${System.currentTimeMillis()}").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
                 requestMethod = "GET"
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("User-Agent", "MusicConvert")
                 setRequestProperty("Accept", "application/json")
                 instanceFollowRedirects = true
             }
             val code = conn.responseCode
-            if (code == 404) return@withContext Result.Failed("仓库暂无发布版本")
+            currentCoroutineContext().ensureActive()
+            if (code == 404) return@withContext Result.Failed("尚未发布更新配置")
             if (code != 200) return@withContext Result.Failed("服务器返回 $code")
 
-            val text = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-            val obj = JSONObject(text)
-            val tag = obj.optString("tag_name").ifBlank { obj.optString("name") }
-            if (tag.isBlank()) return@withContext Result.Failed("没有读到版本号")
-
-            if (compare(tag, current) > 0) Result.Newer(tag) else Result.Latest
-        } catch (e: Exception) {
-            Result.Failed(e.message?.takeIf { it.isNotBlank() } ?: "网络不可用")
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val buffer = CharArray(4096)
+                val body = StringBuilder()
+                var size = reader.read(buffer)
+                while (size >= 0) {
+                    currentCoroutineContext().ensureActive()
+                    body.append(buffer, 0, size)
+                    require(body.length <= 64 * 1024)
+                    size = reader.read(buffer)
+                }
+                body.toString()
+            }
+            currentCoroutineContext().ensureActive()
+            parseManifest(text, current, currentCode, sdk)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.Failed("暂时无法检查更新，请稍后重试")
         } finally {
             conn?.disconnect()
         }
     }
 
-    /** 数字段逐个比，支持 "v1.2.3" 与 "1.2.3-beta" 这类写法。 */
+    fun parseManifest(text: String, current: String, currentCode: Long = 0, sdk: Int = Int.MAX_VALUE): Result = try {
+        val obj = JSONObject(text.trim().removePrefix("\uFEFF"))
+        val version = ((obj.opt("versionName") ?: obj.opt("version")) as? String)?.trim().orEmpty()
+        require(validVersion(version) && validVersion(current))
+        val url = (obj.opt("url") as? String)?.trim() ?: DOWNLOAD_URL
+        val uri = URI(url)
+        require(uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() && uri.userInfo == null)
+        fun integer(key: String, fallback: Long): Long {
+            if (!obj.has(key)) return fallback
+            val value = obj.get(key)
+            require(value is Number && value.toString().matches(Regex("[0-9]+")))
+            return value.toString().toLong()
+        }
+        val code = integer("versionCode", 0)
+        require(code in 0..2_100_000_000L)
+        val minSdk = integer("minSdk", 26)
+        require(minSdk in 1..Int.MAX_VALUE.toLong())
+        val force = obj.opt("forceUpdate") ?: false
+        require(force is Boolean)
+        require(sdk >= minSdk) { "设备系统版本不支持新版" }
+        if (if (code > 0 && currentCode > 0) code > currentCode else compare(version, current) > 0) {
+            Result.Newer(
+                version,
+                (obj.opt("title") as? String)?.trim()?.takeIf { it.isNotEmpty() }?.take(80) ?: "发现新版本",
+                ((obj.opt("notes") ?: obj.opt("announcement")) as? String)?.trim()?.takeIf { it.isNotEmpty() }?.take(8000)
+                    ?: "新版本已发布，包含功能改进与问题修复，建议下载更新。",
+                url, force, code,
+            )
+        } else Result.Latest(url)
+    } catch (_: Exception) {
+        Result.Failed("更新配置无效，请稍后重试")
+    }
+
+    private fun validVersion(version: String): Boolean =
+        Regex("[vV]?[0-9]+(?:\\.[0-9]+){0,3}(?:[-+][a-zA-Z0-9.+-]+)?").matches(version) &&
+            version.trimStart('v', 'V').substringBefore('-').substringBefore('+')
+                .split('.').all { it.toLongOrNull() != null }
+
+    // preview 等后缀不当作不同正式版本，避免同版本反复提醒。
     fun compare(a: String, b: String): Int {
-        val pa = segments(a)
-        val pb = segments(b)
-        for (i in 0 until maxOf(pa.size, pb.size)) {
-            val x = pa.getOrElse(i) { 0 }
-            val y = pb.getOrElse(i) { 0 }
-            if (x != y) return x.compareTo(y)
+        fun segments(v: String) = v.trim().trimStart('v', 'V')
+            .substringBefore('-').substringBefore('+').split('.').map { it.toLong() }
+        val left = segments(a)
+        val right = segments(b)
+        for (i in 0 until maxOf(left.size, right.size)) {
+            val result = left.getOrElse(i) { 0 }.compareTo(right.getOrElse(i) { 0 })
+            if (result != 0) return result
         }
         return 0
     }
-
-    private fun segments(v: String): List<Int> =
-        v.trim().removePrefix("v").removePrefix("V")
-            .substringBefore('-').substringBefore('+')
-            .split('.')
-            .map { it.toIntOrNull() ?: 0 }
 }

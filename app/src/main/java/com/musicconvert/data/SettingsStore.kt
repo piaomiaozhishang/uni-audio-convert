@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.musicconvert.data.model.OutputFormat
+import com.musicconvert.data.model.ThemeColor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -21,6 +22,7 @@ data class AppSettings(
     val keepOriginalTags: Boolean = true,
     val notifyOnFinish: Boolean = true,
     val dynamicColor: Boolean = false,
+    val themeColor: ThemeColor = ThemeColor.ORANGE,
     val outputTreeUri: String? = null,
     val preferDirectCopy: Boolean = true,
 )
@@ -34,6 +36,7 @@ class SettingsStore(private val context: Context) {
         val KEEP_TAGS = booleanPreferencesKey("keep_tags")
         val NOTIFY = booleanPreferencesKey("notify_finish")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        val THEME_COLOR = stringPreferencesKey("theme_color")
         val OUTPUT_TREE = stringPreferencesKey("output_tree_uri")
         val DIRECT_COPY = booleanPreferencesKey("prefer_direct_copy")
     }
@@ -48,6 +51,9 @@ class SettingsStore(private val context: Context) {
             keepOriginalTags = p[Keys.KEEP_TAGS] ?: true,
             notifyOnFinish = p[Keys.NOTIFY] ?: true,
             dynamicColor = p[Keys.DYNAMIC_COLOR] ?: false,
+            themeColor = p[Keys.THEME_COLOR]
+                ?.let { name -> runCatching { ThemeColor.valueOf(name) }.getOrNull() }
+                ?: ThemeColor.ORANGE,
             outputTreeUri = p[Keys.OUTPUT_TREE],
             preferDirectCopy = p[Keys.DIRECT_COPY] ?: true,
         )
@@ -75,6 +81,13 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setDynamicColor(value: Boolean) {
         context.dataStore.edit { it[Keys.DYNAMIC_COLOR] = value }
+    }
+
+    suspend fun setThemeColor(value: ThemeColor) {
+        context.dataStore.edit {
+            it[Keys.THEME_COLOR] = value.name
+            it[Keys.DYNAMIC_COLOR] = false
+        }
     }
 
     suspend fun setOutputTreeUri(uri: String?) {

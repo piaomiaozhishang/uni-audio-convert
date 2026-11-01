@@ -1,0 +1,9 @@
+{
+  "versionCode": 1002,
+  "versionName": "0.1.1",
+  "minSdk": 26,
+  "url": "https://pan.quark.cn/s/b96c401fa924",
+  "title": "发现新版本",
+  "notes": "新版本已发布，包含功能改进与问题修复。\n请下载最新安装包，覆盖安装即可。",
+  "forceUpdate": false
+}

@@ -1,8 +1,19 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// 本地配置用于打包版本号，同一份文件上传 Gitee 后用于通知旧版本。
+val updateManifest = JsonSlurper().parseText(
+    providers.fileContents(rootProject.layout.projectDirectory.file("update.json")).asText.get()
+) as Map<*, *>
+val appVersion = updateManifest["versionName"] as String
+val appVersionCode = (updateManifest["versionCode"] as Number).toInt()
+require(appVersionCode in 1..2_100_000_000)
+require(appVersion.isNotBlank())
 
 android {
     namespace = "com.musicconvert"
@@ -12,8 +23,8 @@ android {
         applicationId = "com.musicconvert"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -44,11 +55,21 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // 与发布版使用相同优化，沿用本地测试证书以覆盖安装之前的测试包。
+        // 正式 release 仍需由发布者提供自己的签名，不能用测试证书发布。
+        create("preview") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            versionNameSuffix = "-preview"
         }
     }
 }
@@ -60,11 +81,12 @@ kotlin {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.03.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.animation:animation")
 
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -81,4 +103,5 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

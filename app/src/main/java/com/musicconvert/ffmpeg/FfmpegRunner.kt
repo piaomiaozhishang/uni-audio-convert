@@ -4,6 +4,8 @@ import android.media.MediaMetadataRetriever
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -29,7 +31,7 @@ object FfmpegRunner {
         if (output.exists()) output.delete()
 
         val command = buildString {
-            append("-y -hide_banner -i ")
+            append("-y -hide_banner -loglevel error -i ")
             append(quote(input.absolutePath))
             for (extra in extraInputs) {
                 append(" -i ")
@@ -41,36 +43,46 @@ object FfmpegRunner {
             append(quote(output.absolutePath))
         }
 
-        suspendCancellableCoroutine<Unit> { cont ->
-            FFmpegKit.executeAsync(
-                command,
-                { session ->
-                    val rc = session.returnCode
-                    if (ReturnCode.isSuccess(rc)) {
-                        if (cont.isActive) cont.resume(Unit)
-                    } else {
-                        val detail = session.failStackTrace
-                            ?.lineSequence()
-                            ?.firstOrNull { it.isNotBlank() }
-                            ?: session.output?.take(200)
-                            ?: ""
-                        if (cont.isActive) {
-                            cont.resumeWithException(
-                                IllegalStateException(
-                                    "FFmpeg 转换失败" + if (detail.isBlank()) "" else "：${detail.take(160)}"
+        val finished = CompletableDeferred<Unit>()
+        var started = false
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val session = FFmpegKit.executeAsync(
+                    command,
+                    { session ->
+                        finished.complete(Unit)
+                        val rc = session.returnCode
+                        if (ReturnCode.isSuccess(rc)) {
+                            if (cont.isActive) cont.resume(Unit)
+                        } else {
+                            val detail = session.failStackTrace
+                                ?.lineSequence()
+                                ?.firstOrNull { it.isNotBlank() }
+                                ?: session.output?.take(200)
+                                ?: ""
+                            if (cont.isActive) {
+                                cont.resumeWithException(
+                                    IllegalStateException(
+                                        "FFmpeg 转换失败" + if (detail.isBlank()) "" else "：${detail.take(160)}"
+                                    )
                                 )
-                            )
+                            }
+                        }
+                    },
+                    null,
+                    { statistics ->
+                        if (cont.isActive && durationMs > 0L) {
+                            val p = (statistics.time.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                            onProgress(p)
                         }
                     }
-                },
-                null,
-                { statistics ->
-                    if (durationMs > 0L) {
-                        val p = (statistics.time.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                        onProgress(p)
-                    }
-                }
-            )
+                )
+                started = true
+                cont.invokeOnCancellation { FFmpegKit.cancel(session.sessionId) }
+            }
+        } finally {
+            // 等待 native 会话退出再删除临时文件，取消后不遗留占用 CPU 的编码任务。
+            if (started) withContext(NonCancellable) { finished.await() }
         }
     }
 

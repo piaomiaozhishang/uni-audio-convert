@@ -18,9 +18,12 @@ data class NowPlaying(
  */
 class PlayerHolder(context: Context) {
 
-    val player: ExoPlayer = ExoPlayer.Builder(context).build().apply {
-        repeatMode = Player.REPEAT_MODE_OFF
+    private val playerDelegate = lazy {
+        ExoPlayer.Builder(context.applicationContext).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+        }
     }
+    val player: ExoPlayer by playerDelegate
 
     private val _nowPlaying = MutableStateFlow<NowPlaying?>(null)
     val nowPlaying: StateFlow<NowPlaying?> = _nowPlaying.asStateFlow()
@@ -37,12 +40,12 @@ class PlayerHolder(context: Context) {
     }
 
     fun stop() {
-        player.stop()
+        if (playerDelegate.isInitialized()) player.stop()
         _nowPlaying.value = null
     }
 
     fun release() {
-        player.release()
+        if (playerDelegate.isInitialized()) player.release()
         _nowPlaying.value = null
     }
 }
